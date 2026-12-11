@@ -1465,12 +1465,68 @@ where
     }
 }
 
+impl<K, V, C> SkipList<K, V, C> {
+    /// Unlinks every removed node from every level.
+    ///
+    /// A node is unlinked lazily, so a removed node can stay linked above level 0. This walks
+    /// each level and finishes that work, destroying a node once its last link is gone. With
+    /// exclusive access (the list is being consumed) no other references can exist, so the
+    /// node can be destroyed as soon as its highest link is removed.
+    fn unlink_removed(&self) {
+        unsafe {
+            let guard = epoch::unprotected();
+            for level in 0..MAX_HEIGHT {
+                let mut pred: TowerRef<'_, K, V> = self.head.as_tower();
+                let mut curr = pred.get_level(level).load(Ordering::Relaxed, guard);
+                while let Some(node) = NodeRef::from_shared(curr) {
+                    let succ = node.get_level(level).load(Ordering::Relaxed, guard);
+                    if succ.tag() == 1 {
+                        // `node` is removed. Unlink it from this level if it is still linked.
+                        match pred.get_level(level).compare_exchange(
+                            Shared::from(node.ptr.as_ptr() as *const Node<K, V>),
+                            succ.with_tag(0),
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                            guard,
+                        ) {
+                            Ok(_) => {
+                                let prev = node
+                                    .refs_and_height
+                                    .fetch_sub(1 << HEIGHT_BITS, Ordering::Release);
+                                // Destroy the node once nothing references it. The height check
+                                // also covers references that will never be released, such as a
+                                // forgotten entry.
+                                if prev >> HEIGHT_BITS == 1 || node.height() == level + 1 {
+                                    fence(Ordering::Acquire);
+                                    Node::finalize(node.ptr.as_ptr());
+                                }
+                                curr = succ.with_tag(0);
+                                continue;
+                            }
+                            Err(err) => {
+                                curr = err.current;
+                                continue;
+                            }
+                        }
+                    }
+                    pred = node.as_tower();
+                    curr = succ;
+                }
+            }
+        }
+    }
+}
+
 impl<K, V, C> IntoIterator for SkipList<K, V, C> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
         unsafe {
+            // Removed nodes can remain linked above level 0, where the level-0 walk below
+            // would never see them. Unlink them first so nothing leaks.
+            self.unlink_removed();
+
             // Load the front node.
             //
             // Unprotected loads are okay because this function is the only one currently using
